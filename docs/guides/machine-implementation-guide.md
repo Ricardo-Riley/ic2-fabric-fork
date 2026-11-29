@@ -242,6 +242,12 @@ override fun writeNbt(nbt: NbtCompound) {
 }
 ```
 
+进度/游标持久化约定：
+
+- 玩家可感知的进度（扫描游标、层数、计时等）必须写入 NBT。`syncedData` 里的显示字段只是**投影**：装载时应以权威进度字段反向重算 GUI 游标，避免"显示有进度、实际扫描从头来"的分叉。
+- 每 tick 推进的进度不要在每 tick 调 `markDirty()`，用基类 `markDirtyThrottled()`（默认 1 次/秒），否则区块会持续变脏。注意 `SyncedData` 的属性写入**不会**触发 `markDirty`，只靠它不保证进度落盘。
+- 需要跨维度/被搬运的进度用**相对机器坐标**存储（参考高级采矿机 `MinerBlockEntity` 的 `AdvScanDX/DY/DZ` + `AdvScanDone`），绝对坐标在 Create/Carry On/结构粘贴等搬运场景会错位。
+
 ### 3.5 核心逻辑：tick()
 
 ```kotlin

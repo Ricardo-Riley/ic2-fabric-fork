@@ -20,7 +20,7 @@
 
 - 资源文件只能新增/修改在 `src/main/resources/assets/ic2_120/**`。
 - `assets/ic2/**` 仅作为被引用上游资源，不可直接修改。
-- 机器类改动后必须同时验证服务端与客户端编译，不接受只跑一侧。
+- 机器类改动后必须同时验证服务端与客户端编译，不接受只跑一侧；该验证统一由云端 CI 执行（见 §7），**本地不跑 Gradle**。
 - 涉及 Screen/ScreenHandler/SyncedData 的改动，必须检查属性顺序与同步链路一致。
 
 ## 3. 注册约定（摘要）
@@ -87,25 +87,21 @@
   - 代码层面：`docs/pitfalls/common-pitfalls.md`
   - 工具链（Kotlin LSP）：`docs/pitfalls/lsp-pitfalls.md` — `goToImplementation` 必须把 `character` 偏移 +2~5；`prepareCallHierarchy` / `incomingCalls` / `outgoingCalls` 在 JB 官方 Kotlin LSP（`2.4.0-dev-3554`）未实现，翻 jar 确认是协议层缺失，不要换偏移浪费时间。
 
-## 7. 提交前验证
+## 7. 提交前验证（云端构建）
 
-推荐最小命令：
+> **规则：本地不编译、不构建。** 编译/构建验证统一由云端 CI 执行；本地只做代码修改与静态检查。
 
-```bash
-./gradlew build
-```
-
-- 运行 Gradle 时**不要**使用 `--no-daemon`（保持 daemon 以复用 JVM、加快增量构建）。
+- CI 工作流：`.github/workflows/build-jar.yml`（`on: [pull_request, push]`，Ubuntu + JDK 25，执行 `./gradlew build`）。
+  - push 任意分支或发 PR 自动触发；`main` / `try-build` 分支构建成功后还会生成 `pre-*` prerelease。
+  - 查看结果：GitHub Actions 对应 run 的 `build` job；产物在 Artifacts（`core/build/libs/`、各 addon `build/libs/`）。
+  - **以 CI 结果作为编译门槛**：CI 红灯先修，不合并、不继续叠加同类改动。
+- 本机不执行 `./gradlew build` / `compileKotlin` / `runDatagen` 等 Gradle 任务：本地没有依赖缓存、网络受限、Gradle 用户目录不可写（沙箱）。
+- 若只改文档，可跳过编译；若改 Kotlin/资源/注册链路，必须等云端 CI 通过。
+- **涉及配方（`@RecipeProvider` / `generateRecipes`）修改时**：`runDatagen` 不在本地跑，需在可运行 Gradle 的云端/远端环境执行 `./gradlew :core:runDatagen`，提交生成的 `data/**` 后再推 CI。否则配方变更不会生效。
+- Guidebook 改动由 CI 的 `./gradlew build` 覆盖（`check` 依赖 `validateGuidebook`）；如云端支持单独任务，可执行 `./gradlew :core:validateGuidebook`。
+- 需要实时预览 Guidebook 时，在可运行 Gradle 的环境执行 `./gradlew :core:printGuidebookDevCommand`，按输出的 `/fabricguidebook dev watch ...` 在游戏内开启热重载。
 - `markDirty()` 仅标记区块需要落盘保存，**不会**触发网络包同步到客户端。同步到客户端需要调用 `world.updateListeners(pos, state, state, NOTIFY_LISTENERS)` + `chunkManager.markForUpdate(pos)`（参考 `markDirtyAndSync()` 模式）。
-
-若只改文档，可跳过编译；若改 Kotlin/资源/注册链路，不可跳过。
-- **涉及配方（`@RecipeProvider` / `generateRecipes`）修改时**，必须先执行 `./gradlew :core:runDatagen` 重新生成 data json，再 `./gradlew build`。否则配方变更不会生效。
-- Guidebook 文档改动后，优先执行 `./gradlew :core:validateGuidebook`，它会用 Fabric Guidebook 的 `PageCompiler.parse` 校验页面与链接。
-- 需要实时预览 Guidebook 时，先执行 `./gradlew :core:printGuidebookDevCommand`，按输出的 `/fabricguidebook dev watch ...` 命令在游戏内开启热重载。
-
-- 若遇到 Gradle lock（如 `gradle-*.zip.lck`）导致构建或 datagen 失败，直接删除对应 `.lck` 文件后重试：
-  - Linux: `rm -f ~/.gradle/wrapper/dists/gradle-*.zip.lck`
-  - Windows: `Remove-Item -Force "$env:USERPROFILE\.gradle\wrapper\dists\...\gradle-*.zip.lck" -ErrorAction SilentlyContinue`
+- （仅在允许 Gradle 的环境手动构建时）若遇到 `gradle-*.zip.lck` 锁导致失败，删除对应 `.lck` 后重试。
 
 ## 8. 设计原则
 
@@ -171,18 +167,19 @@
 
 ### 修改合成配方后
 1. 修改 companion object 中 `@RecipeProvider` 方法
-2. 运行 `./gradlew :core:runDatagen`
-3. 构建 `./gradlew build`
+2. 在可运行 Gradle 的云端/远端环境执行 `./gradlew :core:runDatagen`（本地不跑）
+3. 提交生成的 `data/**`，推送后由云端 CI 构建验证
 
 ### 重命名（注册名 + 类名）
 1. `grep -r` 完整搜索旧名（区分大小写：`FluidBottler` / `fluid_bottler` / `FLUID_BOTTLER`）
 2. `git mv` 移动所有源文件（保持 rename 跟踪）
 3. 全局替换内容（可用 `sed -i`）
 4. 更新 lang 文件（zh_cn.json / en_us.json 中的 key）
-5. 运行 datagen 重新生成 data 文件
-6. 构建验证
+5. 在可运行 Gradle 的云端/远端环境运行 datagen 重新生成 data 文件
+6. 推送后由云端 CI 构建验证
 
 ### 提交前确认
+- 编译/构建以云端 CI 结果为准（本地不跑 Gradle，见 §7）；CI 通过后再视为可合并。
 - 干净的功能 commit，没有 fixup/amend（分支同步状态机制已暂停，无需附同步状态 commit）
 
 ## 12. 源码参考（MC 源码 & Fabric API）

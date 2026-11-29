@@ -14,6 +14,9 @@ import com.mcdebug.runner.setBeField
 import com.mcdebug.runner.setBlocks
 import com.mcdebug.runner.setSlot
 import com.mcdebug.runner.waitUntil
+import com.mcdebug.runner.waitTicks
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 /**
@@ -157,4 +160,46 @@ class AdvancedMinerTest {
 
     private fun getRunning(ctx: TestContext): Int =
         ctx.api.be.getField(ctx.origin, "Running_Low").asJsonObject.get("value").asInt
+
+    /**
+     * 回归（下界进度丢失）：高级机的远程扫描游标必须随 NBT 落盘。
+     * 修复前 advancedScanPos 只在内存里，区块卸载/重开存档后扫描会从顶层重新开始。
+     */
+    @Test
+    fun `advanced scan cursor persisted to nbt`(ctx: TestContext) {
+        setupAdvancedMiner(ctx)
+        setBlocks(ctx, listOf(ctx.pos(0, 0, -1) to "minecraft:redstone_block"))
+        waitUntil(ctx, beFieldGreaterThan(ctx.origin, "Running_Low", 0), 8 * 20)
+        waitTicks(ctx, 80)
+
+        val nbt = ctx.api.be.getNbt(ctx.origin).asJsonObject.get("nbt").asJsonObject
+        assertTrue(
+            nbt.has("AdvScanDX") && nbt.has("AdvScanDY") && nbt.has("AdvScanDZ"),
+            "advanced scan cursor must be persisted to NBT: $nbt",
+        )
+        val dy = nbt.get("AdvScanDY").asInt
+        assertTrue(dy <= -1, "scan cursor must be below the machine: dy=$dy")
+        val dx = nbt.get("AdvScanDX").asInt
+        val dz = nbt.get("AdvScanDZ").asInt
+        assertTrue(
+            kotlin.math.abs(dx) <= 33 && kotlin.math.abs(dz) <= 33,
+            "scan cursor must be stored relative to the miner: dx=$dx dz=$dz",
+        )
+
+        // 不变式：GUI 游标（syncedData 的 High/Low 两段）只是扫描指针的投影
+        val cursorHigh = nbt.get("CursorX_High")?.asInt
+        val cursorLow = nbt.get("CursorX_Low")?.asInt
+        assertTrue(cursorHigh != null && cursorLow != null, "synced cursor fields missing from NBT: $nbt")
+        val cursorX = (cursorHigh!! shl 16) or (cursorLow!! and 0xFFFF)
+        assertEquals(dx, cursorX, "GUI cursor X must be the projection of the scan cursor")
+
+        waitTicks(ctx, 60)
+        val nbt2 = ctx.api.be.getNbt(ctx.origin).asJsonObject.get("nbt").asJsonObject
+        val moved = nbt2.get("AdvScanDX").asInt != dx || nbt2.get("AdvScanDZ").asInt != dz
+        assertTrue(
+            moved,
+            "scan cursor must keep advancing: before=($dx,$dz) " +
+                "after=(${nbt2.get("AdvScanDX")},${nbt2.get("AdvScanDZ")})",
+        )
+    }
 }

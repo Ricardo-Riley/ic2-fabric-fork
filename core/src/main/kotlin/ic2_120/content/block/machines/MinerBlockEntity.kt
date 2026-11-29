@@ -151,6 +151,12 @@ abstract class BaseMinerBlockEntity(
         const val ADVANCED_SCAN_COST = 250L
         const val ADVANCED_SCAN_STEP = 64L
         const val ADVANCED_MINE_COST = 512L
+
+        // 高级机扫描进度持久化：相对机器坐标存储（搬运/粘贴后仍按相对偏移续扫），见 advancedScanPos 注释。
+        private const val NBT_ADV_SCAN_DX = "AdvScanDX"
+        private const val NBT_ADV_SCAN_DY = "AdvScanDY"
+        private const val NBT_ADV_SCAN_DZ = "AdvScanDZ"
+        private const val NBT_ADV_SCAN_DONE = "AdvScanDone"
     }
 
     private val inventory = DefaultedList.ofSize(INVENTORY_SIZE, ItemStack.EMPTY)
@@ -160,12 +166,17 @@ abstract class BaseMinerBlockEntity(
     private var progressMode = -1
     private var advancedTicker = 0
     private var advancedTarget: BlockPos? = null
+    /**
+     * 高级机远程扫描游标 = 挖掘进度（绝对坐标；持久化时转换成相对机器坐标的 DX/DY/DZ）。
+     * null = 尚未开始 / 已重置；扫到世界底部后由 [advancedScanDone] 表示完成。
+     * 不变式：非 null 时 sync.cursorX/Z == x/z - pos.x/z，sync.cursorY == y（GUI 游标只是它的投影）。
+     */
     private var advancedScanPos: BlockPos? = null
+    /** 高级机扫描已到世界底部：持久化后重载仍停机，直到玩家点重置。 */
+    private var advancedScanDone = false
     private var normalPipeRecoveryTicks = 0
     /** 普通矿机到底标志：钻到不可破坏方块（基岩）或世界底部后自动进入管道回收，直到收完或 GUI 重启。 */
     private var normalReachedBottom = false
-    private var resetWaitingForRedstone = false
-    private var redstoneStateAtReset = false
     private var renderTarget: BlockPos? = null
     private var renderTargetTime = -1L
     private var normalPipeY: Int? = null
@@ -299,16 +310,7 @@ abstract class BaseMinerBlockEntity(
         if (world.isClient) return
         tickComponents()
         val server = world as? ServerWorld ?: return
-        val working = if (resetWaitingForRedstone) {
-            val currentRedstone = server.isReceivingRedstonePower(pos)
-            if (currentRedstone == redstoneStateAtReset) {
-                false
-            } else {
-                resetWaitingForRedstone = false
-                advancedTicker = 0
-                if (advanced) tickAdvanced(server) else tickNormal(server)
-            }
-        } else if (advanced) tickAdvanced(server) else tickNormal(server)
+        val working = if (advanced) tickAdvanced(server) else tickNormal(server)
         setActiveState(server, pos, state, working)
         sync.running = if (working) 1 else 0
         sync.energy = sync.amount.toInt().coerceAtLeast(0)
@@ -514,6 +516,8 @@ abstract class BaseMinerBlockEntity(
     /** Remote scan with a 20-tick work period; no pipe or drill is required. */
     private fun tickAdvanced(world: ServerWorld): Boolean {
         if (world.isReceivingRedstonePower(pos) == hasRedstoneInverted()) return false
+        // 扫到世界底部后保持停机，直到玩家点重置（旧实现会永远 return true，使 running 恒为 1）。
+        if (advancedScanDone) return false
         val scanner = getStack(SLOT_SCANNER); val type = scannerType() ?: return false
         val scannerTool = scanner.item as? IElectricTool ?: return false
         // 超频耗能惩罚：1.6^n 计入单次扫描/单次开采成本（向上取整，整数 EU）
@@ -523,12 +527,14 @@ abstract class BaseMinerBlockEntity(
         advancedTicker++
         if (advancedTicker < 20) return true
         advancedTicker = 0
+        // 扫描游标变化后按秒落盘：只扫不挖时没有 harvest 的 markDirty，卸载/重启前必须自己标脏。
+        markDirtyThrottled()
         val range = if (type == ScannerType.OV) 32 else 16
         if (advancedScanPos == null) advancedScanPos = BlockPos(pos.x - range - 1, pos.y - 1, pos.z - range)
         // 超频速度：扫描步数按 1.4286^n 指数缩放（替代旧的线性 5×(1+n)），耗能按 1.6^n 计（ceil 取整）
         var scans = max(1, ceil(5f * speedMultiplier).toInt())
         while (scans-- > 0) {
-            val next = advanceAdvancedScan(range) ?: return true
+            val next = advanceAdvancedScan(range) ?: return false
             if (!useScanner(scanner, scanStepCost)) return false
             val state = world.getBlockState(next)
             if (!state.isAir && canMineAdvanced(world, next, state)) {
@@ -544,14 +550,36 @@ abstract class BaseMinerBlockEntity(
     }
 
     private fun hasRedstoneInverted() = SLOT_UPGRADE_INDICES.any { getStack(it).item is RedstoneInverterUpgrade }
-    /** Count overclocker items including the full stack size in each upgrade slot. */
+    /** 推进扫描游标；到世界底部返回 null 并置 [advancedScanDone]。 */
     private fun advanceAdvancedScan(range: Int): BlockPos? {
         val current = advancedScanPos ?: return null
-        var x = current.x; var y = current.y; var z = current.z
-        if (x < pos.x + range) x++ else if (z < pos.z + range) { x = pos.x - range; z++ } else { x = pos.x - range; z = pos.z - range; y-- }
+        var x = current.x
+        var y = current.y
+        var z = current.z
+        if (x < pos.x + range) {
+            x++
+        } else if (z < pos.z + range) {
+            x = pos.x - range
+            z++
+        } else {
+            x = pos.x - range
+            z = pos.z - range
+            y--
+        }
         val bottomY = world?.bottomY ?: return null
-        if (y < bottomY) { advancedScanPos = BlockPos(x, y, z); return null }
-        val result = BlockPos(x, y, z); advancedScanPos = result; sync.cursorX = x - pos.x; sync.cursorY = y; sync.cursorZ = z - pos.z; return result
+        if (y < bottomY) {
+            // 用显式完成标记而不是"越界 y"隐式哨兵：搬运/换维度后完成态仍然可靠。
+            advancedScanDone = true
+            advancedScanPos = null
+            markDirty()
+            return null
+        }
+        val result = BlockPos(x, y, z)
+        advancedScanPos = result
+        sync.cursorX = x - pos.x
+        sync.cursorY = y
+        sync.cursorZ = z - pos.z
+        return result
     }
 
     private fun isOreLike(world: World, target: BlockPos, state: BlockState): Boolean =
@@ -629,15 +657,13 @@ abstract class BaseMinerBlockEntity(
     }
 
     fun getRenderDrillTarget(time: Long): BlockPos? = renderTarget?.takeIf { time - renderTargetTime <= 8 }
-    /** Reset the scan target and wait for the next redstone edge before resuming. */
+    /** 重置扫描：高级机立即从顶层开始新一轮（不等红石边沿），普通机从当前柱顶重新扫描。 */
     fun restartScan() {
         scanLevel = Int.MIN_VALUE
         sync.cursorX = 0; sync.cursorY = pos.y - 1; sync.cursorZ = 0
         sync.progressTicks = 0
-        advancedScanPos = null; advancedTarget = null
+        advancedScanPos = null; advancedTarget = null; advancedScanDone = false; advancedTicker = 0
         normalReachedBottom = false
-        resetWaitingForRedstone = advanced
-        redstoneStateAtReset = world?.isReceivingRedstonePower(pos) ?: false
         markDirty()
     }
     fun startPipeRecovery() { /* GUI compatibility; advanced mining does not use pipes. */ }
@@ -645,10 +671,55 @@ abstract class BaseMinerBlockEntity(
     fun toggleSilkTouch() { if (sync.running == 0) { sync.silkTouch = if (sync.silkTouch == 0) 1 else 0; markDirty() } }
 
     private fun writeMinerNbt(nbt: NbtCompound) {
-        nbt.putLong("EnergyStored", sync.amount); nbt.putInt("ScanLevel", scanLevel); nbt.putInt("ProgressMode", progressMode); nbt.putInt("AdvancedTicker", advancedTicker); nbt.putInt("NormalPipeRecoveryTicks", normalPipeRecoveryTicks); nbt.putBoolean("NormalReachedBottom", normalReachedBottom)
-        nbt.putLong("RenderTargetTime", renderTargetTime); nbt.putBoolean("ResetWaitingForRedstone", resetWaitingForRedstone); nbt.putBoolean("RedstoneStateAtReset", redstoneStateAtReset); renderTarget?.let { nbt.putInt("RenderTargetX", it.x); nbt.putInt("RenderTargetY", it.y); nbt.putInt("RenderTargetZ", it.z) }
+        nbt.putLong("EnergyStored", sync.amount)
+        nbt.putInt("ScanLevel", scanLevel)
+        nbt.putInt("ProgressMode", progressMode)
+        nbt.putInt("AdvancedTicker", advancedTicker)
+        nbt.putInt("NormalPipeRecoveryTicks", normalPipeRecoveryTicks)
+        nbt.putBoolean("NormalReachedBottom", normalReachedBottom)
+        nbt.putLong("RenderTargetTime", renderTargetTime)
+        renderTarget?.let {
+            nbt.putInt("RenderTargetX", it.x)
+            nbt.putInt("RenderTargetY", it.y)
+            nbt.putInt("RenderTargetZ", it.z)
+        }
+        // 扫描进度：相对机器坐标持久化，见 advancedScanPos 注释。
+        advancedScanPos?.let {
+            nbt.putInt(NBT_ADV_SCAN_DX, it.x - pos.x)
+            nbt.putInt(NBT_ADV_SCAN_DY, it.y - pos.y)
+            nbt.putInt(NBT_ADV_SCAN_DZ, it.z - pos.z)
+        }
+        if (advancedScanDone) nbt.putBoolean(NBT_ADV_SCAN_DONE, true)
     }
-    override fun readNbt(nbt: NbtCompound) { super.readNbt(nbt); Inventories.readNbt(nbt, inventory); syncedData.readNbt(nbt); sync.amount = nbt.getLong("EnergyStored"); sync.syncCommittedAmount(); scanLevel = nbt.getInt("ScanLevel"); progressMode = nbt.getInt("ProgressMode"); advancedTicker = nbt.getInt("AdvancedTicker"); normalPipeRecoveryTicks = nbt.getInt("NormalPipeRecoveryTicks").coerceIn(0, 19); normalReachedBottom = nbt.getBoolean("NormalReachedBottom"); resetWaitingForRedstone = nbt.getBoolean("ResetWaitingForRedstone"); redstoneStateAtReset = nbt.getBoolean("RedstoneStateAtReset"); renderTargetTime = nbt.getLong("RenderTargetTime"); if (nbt.contains("RenderTargetX")) renderTarget = BlockPos(nbt.getInt("RenderTargetX"), nbt.getInt("RenderTargetY"), nbt.getInt("RenderTargetZ")) }
+
+    override fun readNbt(nbt: NbtCompound) {
+        super.readNbt(nbt)
+        Inventories.readNbt(nbt, inventory)
+        syncedData.readNbt(nbt)
+        sync.amount = nbt.getLong("EnergyStored")
+        sync.syncCommittedAmount()
+        scanLevel = nbt.getInt("ScanLevel")
+        progressMode = nbt.getInt("ProgressMode")
+        advancedTicker = nbt.getInt("AdvancedTicker")
+        normalPipeRecoveryTicks = nbt.getInt("NormalPipeRecoveryTicks").coerceIn(0, 19)
+        normalReachedBottom = nbt.getBoolean("NormalReachedBottom")
+        renderTargetTime = nbt.getLong("RenderTargetTime")
+        if (nbt.contains("RenderTargetX")) {
+            renderTarget = BlockPos(nbt.getInt("RenderTargetX"), nbt.getInt("RenderTargetY"), nbt.getInt("RenderTargetZ"))
+        }
+        // 扫描进度：只在键存在时覆盖，避免工具类模组/mcdebug 用局部 NBT 调用 readNbt 时清空进度。
+        if (nbt.contains(NBT_ADV_SCAN_DX)) {
+            val dx = nbt.getInt(NBT_ADV_SCAN_DX)
+            val dy = nbt.getInt(NBT_ADV_SCAN_DY)
+            val dz = nbt.getInt(NBT_ADV_SCAN_DZ)
+            advancedScanPos = BlockPos(pos.x + dx, pos.y + dy, pos.z + dz)
+            // 不变式：GUI 游标只是扫描指针的投影，装载后以指针为准重算，避免显示与进度分叉。
+            sync.cursorX = dx
+            sync.cursorY = pos.y + dy
+            sync.cursorZ = dz
+        }
+        if (nbt.contains(NBT_ADV_SCAN_DONE)) advancedScanDone = nbt.getBoolean(NBT_ADV_SCAN_DONE)
+    }
     override fun writeNbt(nbt: NbtCompound) { super.writeNbt(nbt); Inventories.writeNbt(nbt, inventory); syncedData.writeNbt(nbt); writeMinerNbt(nbt) }
     override fun toInitialChunkDataNbt() = createNbt()
     override fun toUpdatePacket(): Packet<ClientPlayPacketListener> = BlockEntityUpdateS2CPacket.create(this)

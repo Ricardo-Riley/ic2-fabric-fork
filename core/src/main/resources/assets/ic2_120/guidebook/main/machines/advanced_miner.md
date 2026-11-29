@@ -30,7 +30,9 @@ The scanner controls the horizontal square that is checked on every layer below 
 - **OD Scanner**: radius 6, a 13x13 area.
 - **OV Scanner**: radius 12, a 25x25 area.
 
-The cursor starts at the layer directly under the miner, scans across the square, then moves down one layer. The miner stops when it reaches the bottom of the world. The GUI shows the current cursor coordinates, and the reset button restarts the scan from the top.
+The cursor starts at the layer directly under the miner, scans across the square, then moves down one layer. The miner stops when it reaches the bottom of the world. The GUI shows the current cursor coordinates, and the reset button immediately restarts the scan from the top.
+
+Scan progress is saved with the world: after a chunk reload or a server restart the miner continues from its last position instead of rescanning from the top.
 
 In blacklist mode, every breakable non-fluid block with drops is eligible unless it matches a filter. In whitelist mode, only blocks whose drops match a filter are mined. Machine blocks, block entities, fluids, and unbreakable blocks are ignored.
 
